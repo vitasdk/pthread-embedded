@@ -54,6 +54,18 @@
 
 #define PTHREAD_EVID_CANCEL 0x1
 
+/* No Vita wait can also end on a thread's cancel flag, so the cancellable waits below block in
+ * slices and check the flag between them. A post or a thread's end still ends a slice at once;
+ * the slice length only bounds how late a pthread_cancel is noticed. It starts short and doubles
+ * up to MAX_POLLING_DELAY_IN_us, so a long wait wakes about 10 times a second rather than
+ * thousands. */
+#define MAX_POLLING_DELAY_IN_us (100 * 1000)
+
+static inline SceUInt next_polling_delay(SceUInt delay)
+{
+	return delay < MAX_POLLING_DELAY_IN_us / 2 ? delay * 2 : MAX_POLLING_DELAY_IN_us;
+}
+
 #if 1
 #include <psp2/kernel/clib.h>
 #define DEBUG_PRINT(...) sceClibPrintf(__VA_ARGS__)
@@ -244,6 +256,7 @@ pte_osResult pte_osThreadWaitForEnd(pte_osThreadHandle threadHandle)
 	int status = 0;
 	pspThreadData *pThreadData = *(pspThreadData **)vitasdk_get_pthread_data(0);
 	SceUID evid = pThreadData->evid;
+	SceUInt delay = POLLING_DELAY_IN_us;
 	while (1)
 	{
 		unsigned int bits = 0;
@@ -254,7 +267,8 @@ pte_osResult pte_osThreadWaitForEnd(pte_osThreadHandle threadHandle)
 			return PTE_OS_INTERRUPTED;
 		}
 
-		SceUInt timeout = POLLING_DELAY_IN_us;
+		SceUInt timeout = delay;
+		delay = next_polling_delay(delay);
 		int res = sceKernelWaitThreadEndCB(threadHandle, &status, &timeout);
 
 		if (res < 0)
@@ -483,6 +497,7 @@ pte_osResult pte_osSemaphoreCancellablePend(pte_osSemaphoreHandle semHandle, uns
 	pspThreadData *pThreadData = *(pspThreadData **)vitasdk_get_pthread_data(0);
 	SceUInt32 start = sceKernelGetProcessTimeLow();
 	SceUID evid = pThreadData->evid;
+	SceUInt delay = 5*POLLING_DELAY_IN_us;
 	while (1)
 	{
 		unsigned int bits = 0;
@@ -493,7 +508,17 @@ pte_osResult pte_osSemaphoreCancellablePend(pte_osSemaphoreHandle semHandle, uns
 
 
 		// only poll the semaphore
-		SceUInt semTimeout = 5*POLLING_DELAY_IN_us;
+		SceUInt semTimeout = delay;
+		delay = next_polling_delay(delay);
+		if (pTimeout)
+		{
+			// keep a timed wait from overshooting its timeout by more than the first slice
+			SceUInt32 elapsed = sceKernelGetProcessTimeLow() - start;
+			SceUInt32 limit = (*pTimeout) * 1000;
+			SceUInt32 left = elapsed < limit ? limit - elapsed : 0;
+			if (left < semTimeout)
+				semTimeout = left > 5*POLLING_DELAY_IN_us ? left : 5*POLLING_DELAY_IN_us;
+		}
 		int res = sceKernelWaitSema(semHandle, 1, &semTimeout);
 
 		if (res < 0)
